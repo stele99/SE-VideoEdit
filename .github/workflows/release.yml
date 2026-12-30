@@ -1,0 +1,68 @@
+name: Release
+
+# Ein Tag wie v1.0.0 baut SEVideo, prüft das Installationsprogramm und veröffentlicht es.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Programm bauen
+        run: |
+          $v = "${{ github.ref_name }}".TrimStart("v")
+          dotnet publish src/SEVideo -c Release --self-contained -p:PublishReadyToRun=true -p:DebugType=none -p:Version=$v -o dist/SEVideo
+          if ($LASTEXITCODE) { exit 1 }
+          Remove-Item dist/SEVideo/onnxruntime*.lib -ErrorAction SilentlyContinue
+
+      - name: Installationsprogramm bauen
+        run: |
+          $v = "${{ github.ref_name }}".TrimStart("v")
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q "/DVersion=$v" "/DQuelle=$PWD\dist\SEVideo" installer\SEVideo.iss
+          if ($LASTEXITCODE) { exit 1 }
+
+      - name: Installieren, starten, entfernen
+        run: |
+          $ErrorActionPreference = "Stop"
+          $dir = "$env:RUNNER_TEMP\SEVideo-Test"
+          $p = Start-Process dist\setup\SEVideo-Setup.exe -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=$dir" -Wait -PassThru
+          if ($p.ExitCode) { throw "Installation: Code $($p.ExitCode)" }
+          foreach ($f in "SEVideo.exe","avcodec-61.dll","onnxruntime.dll","modelle\yunet.onnx","modelle\yamnet.onnx","LICENSE.txt","THIRD-PARTY.md") { if (-not (Test-Path "$dir\$f")) { throw "$f fehlt" } }
+          $a = Start-Process "$dir\SEVideo.exe" -PassThru
+          Start-Sleep 15; $a.Refresh()
+          if ($a.HasExited) { throw "SEVideo hat sich beendet: Code $($a.ExitCode)" }
+          "Fenster: '$($a.MainWindowTitle)'"
+          if ($a.MainWindowTitle -notlike "*SEVideo*") { throw "Kein Programmfenster" }
+          if (Test-Path "$env:LOCALAPPDATA\SEVideo\fehler.log") { Get-Content "$env:LOCALAPPDATA\SEVideo\fehler.log"; throw "Fehler beim Start" }
+          $a.Kill(); $a.WaitForExit()
+          $u = Start-Process "$dir\unins000.exe" -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait -PassThru
+          Start-Sleep 5
+          if (Test-Path "$dir\SEVideo.exe") { throw "Deinstallation unvollständig" }
+
+      - name: Veröffentlichen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $h = (Get-FileHash dist\setup\SEVideo-Setup.exe -Algorithm SHA256).Hash.ToLower()
+          $t = @"
+          **SEVideo-Setup.exe** herunterladen und starten. Für Windows 10 und 11 (64 Bit), ohne Administratorrechte.
+
+          Das Programm ist nicht digital signiert. Meldet sich Windows mit „Der Computer wurde durch Windows geschützt“: *Weitere Informationen* → *Trotzdem ausführen*.
+
+          SHA-256: ``$h``
+          "@
+          $t | Set-Content notes.md -Encoding utf8
+          gh release create "${{ github.ref_name }}" dist\setup\SEVideo-Setup.exe --title "SEVideo ${{ github.ref_name }}" --notes-file notes.md --verify-tag
